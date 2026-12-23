@@ -10,6 +10,7 @@ from .const import (
     MODE_TO_CONFIG, NO_WATER_FLUX, WATER_TEMP_TOO_LOW,
     MAX_UPDATE_RETRIES, MAX_SET_CONFIG_RETRIES, UPDATE_ATTEMPT_TIMEOUT,
     SET_ATTEMPT_TIMEOUT, RETRY_DELAY, STALE_DATA_GRACE_SECONDS,
+    WATER_FLOW_GRACE_SECONDS,
 )
 from .udpclient import UDPClient
 
@@ -32,6 +33,11 @@ class AlsavoPro:
         self._last_success = None
         self._last_update_error = None
         self._online = False
+        # A real off reading without a flow alarm establishes user/device intent.
+        # During a flow alarm, the power bit can fall even though a mode is selected.
+        self._enabled_before_flow_loss = None
+        self._explicit_off_requested = False
+        self._last_reported_power = None
 
     async def _connect(self):
         await self._session.connect(
@@ -39,10 +45,18 @@ class AlsavoPro:
         )
 
     async def _query_once(self):
-        await self._connect()
-        data = await self._session.query_all()
+        try:
+            await self._connect()
+        except TimeoutError as err:
+            raise TimeoutError("Heat pump authentication timed out") from err
+        try:
+            data = await self._session.query_all()
+        except TimeoutError as err:
+            raise TimeoutError("Heat pump status query timed out") from err
         if data is None or not data.parts or not data.has_config_value(4):
             raise ConnectionError("Heat pump response did not include its power and mode settings")
+        if not all(data.has_status_value(idx) for idx in (16, 48)):
+            raise ConnectionError("Heat pump response did not include water temperature and flow status")
         return data
 
     async def update(self):
@@ -62,14 +76,17 @@ class AlsavoPro:
                     continue
 
                 self._data = data
+                self._record_operating_state()
                 self._last_success = monotonic()
                 self._last_update_error = None
                 self._online = True
                 return True
 
+            grace = (WATER_FLOW_GRACE_SECONDS if self.waiting_for_water_flow
+                     else STALE_DATA_GRACE_SECONDS)
             self._online = (
                 self._last_success is not None
-                and monotonic() - self._last_success < STALE_DATA_GRACE_SECONDS
+                and monotonic() - self._last_success < grace
             )
             return False
 
@@ -164,6 +181,33 @@ class AlsavoPro:
         return self._data.get_config_value(4) & 32 == 32
 
     @property
+    def has_water_flow_fault(self):
+        """The controller reported no water flow or a flow-switch fault."""
+        return bool(self.get_status_value(48) & 0x4)
+
+    def _record_operating_state(self):
+        """Separate a flow interlock from a normal device power-off."""
+        power = self.is_power_on
+        if power:
+            # A new powered-on report, or normal operation, supersedes off intent.
+            if self._last_reported_power is False or not self.has_water_flow_fault:
+                self._explicit_off_requested = False
+            self._enabled_before_flow_loss = True
+        elif not self.has_water_flow_fault:
+            self._enabled_before_flow_loss = False
+            self._explicit_off_requested = False
+        self._last_reported_power = power
+
+    @property
+    def waiting_for_water_flow(self):
+        """Report a selected mode paused by the device's flow protection."""
+        return self.has_water_flow_fault and (
+            self.is_power_on
+            or (self._enabled_before_flow_loss is not False
+                and not self._explicit_off_requested)
+        )
+
+    @property
     def power_mode(self):
         return self._data.get_config_value(16)
 
@@ -186,7 +230,7 @@ class AlsavoPro:
     @property
     def errors(self):
         error = ""
-        if self.get_status_value(48) & 0x4 == 0x4:
+        if self.has_water_flow_fault:
             error += NO_WATER_FLUX
         if self.get_status_value(49) & 0x400 == 0x400:
             error += WATER_TEMP_TOO_LOW
@@ -194,15 +238,23 @@ class AlsavoPro:
 
     async def set_power_off(self):
         await self.set_config(4, self._data.get_config_value(4) & 0xFFDF)
+        self._explicit_off_requested = True
+        self._enabled_before_flow_loss = False
 
     async def set_cooling_mode(self):
         await self.set_config(4, (self._data.get_config_value(4) & 0xFFDC) + 32)
+        self._explicit_off_requested = False
+        self._enabled_before_flow_loss = True
 
     async def set_heating_mode(self):
         await self.set_config(4, (self._data.get_config_value(4) & 0xFFDC) + 33)
+        self._explicit_off_requested = False
+        self._enabled_before_flow_loss = True
 
     async def set_auto_mode(self):
         await self.set_config(4, (self._data.get_config_value(4) & 0xFFDC) + 34)
+        self._explicit_off_requested = False
+        self._enabled_before_flow_loss = True
 
     async def set_power_mode(self, value: int):
         await self.set_config(16, value)
@@ -342,7 +394,7 @@ class Payload:
         self.data = []
 
     def get_value(self, idx):
-        if idx - self.startIdx < 0 or idx - self.startIdx > self.data.__len__():
+        if not 0 <= idx - self.startIdx < len(self.data):
             return 0
         return self.data[idx - self.startIdx]
 
@@ -376,6 +428,9 @@ class QueryResponse:
             return 0
         else:
             return self.__status.get_value(idx)
+
+    def has_status_value(self, idx: int) -> bool:
+        return self.__status is not None and 0 <= idx - self.__status.startIdx < len(self.__status.data)
 
     def has_config_value(self, idx: int) -> bool:
         return self.__config is not None and 0 <= idx - self.__config.startIdx < len(self.__config.data)

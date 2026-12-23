@@ -33,7 +33,16 @@ The form checks basic input validity, not whether the pump is reachable. Correct
 | 4 | Cooling; Idle when compressor frequency is zero |
 | 5 or other unknown code | Activity unknown |
 
-Power off overrides this mapping. An unavailable pump does not report activity. Codes 1, 3 and 4 were observed on the user's pump; mappings may differ on other models. Auto remains a selectable mode; code 5 is not assumed to indicate actual heating or cooling.
+A reported no-water-flow alarm pauses an enabled mode: the thermostat retains
+Heat, Cool or Auto and reports Idle instead of Off, even if the controller
+clears its power bit. An explicit Off request through Home Assistant remains
+Off once the power bit is off. A normal power-off with no flow fault also
+reports Off. During an active flow alarm, a power-off via another app and a
+flow-induced shutdown can be indistinguishable on the wire. On startup with
+an existing flow fault and no previous state, the selected mode is treated as
+paused. This reporting change never sends an automatic power-on command.
+
+Power off without a flow interlock overrides the activity mapping. An unavailable pump does not report activity. Codes 1, 3 and 4 were observed on the user's pump; mappings may differ on other models. Auto remains a selectable mode; code 5 is not assumed to indicate actual heating or cooling.
 
 ## Show the fault inside the thermostat card
 
@@ -42,7 +51,7 @@ With AlsavoPro 0.1.3 or newer, the dashboard feature loads automatically.
 1. Update AlsavoPro and restart Home Assistant. Refresh the dashboard in your browser.
 2. Edit your existing **Pool** thermostat card. Under **Features**, select **Add feature → AlsavoPro heat pump status**, then save.
 
-If the heat pump shuts down on a water flow fault, the card shows **Off · Waiting for water flow** and the selected mode beneath the thermostat controls. You can remove the separate Markdown card if you added one earlier.
+If the heat pump shuts down on a water flow fault, the card shows **Idle · Waiting for water flow** and the selected mode beneath the thermostat controls. You can remove the separate Markdown card if you added one earlier.
 
 ## Connection reliability
 
@@ -52,7 +61,7 @@ A failed poll is retried once, with a fresh authentication handshake. Polling an
 writes are serialized to prevent overlapping handshakes.
 
 If both attempts fail, the latest confirmed reading is retained while it is
-less than 60 seconds old at the end of the poll. The thermostat exposes
+less than 60 seconds old at the end of the poll (180 seconds while the last confirmed state is waiting for water flow). The thermostat exposes
 `data_stale: true` during this grace period. With no prior reading or once
 the grace period expires, the entities become unavailable and the connectivity
 sensor reports disconnected. Normal polling automatically resumes after a
