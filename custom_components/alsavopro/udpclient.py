@@ -1,6 +1,8 @@
 import asyncio
 import logging
 
+from .const import UDP_RESPONSE_TIMEOUT
+
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -34,11 +36,13 @@ class UDPClient:
             self.transport.sendto(self.message)
 
         def datagram_received(self, data, addr):
-            self.future.set_result(data)
+            if not self.future.done():
+                self.future.set_result(data)
             self.transport.close()
 
         def error_received(self, exc):
-            self.future.set_exception(exc)
+            if not self.future.done():
+                self.future.set_exception(exc)
 
         def connection_lost(self, exc):
             if not self.future.done():
@@ -52,11 +56,11 @@ class UDPClient:
         )
 
         try:
-            data = await asyncio.wait_for(future, timeout=5.0)
+            data = await asyncio.wait_for(future, timeout=UDP_RESPONSE_TIMEOUT)
             return data, b'0'
         except asyncio.TimeoutError:
-            _LOGGER.error("Timeout: No response from server in 5 seconds.")
-            return None
+            _LOGGER.debug("No UDP response within %s seconds", UDP_RESPONSE_TIMEOUT)
+            raise
         finally:
             transport.close()
 

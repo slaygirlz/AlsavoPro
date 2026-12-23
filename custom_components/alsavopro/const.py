@@ -24,6 +24,13 @@ MODE_TO_CONFIG = {0: 2,  # Cool
 NO_WATER_FLUX = "No water flux or water flow switch failure.\n\r"
 WATER_TEMP_TOO_LOW = "Water temperature (T2) too low protection under cooling mode.\n\r"
 
-# Max retries
-MAX_UPDATE_RETRIES = 10
-MAX_SET_CONFIG_RETRIES = 10
+# Retry at most once after the first attempt.
+MAX_UPDATE_RETRIES = 1
+MAX_SET_CONFIG_RETRIES = 1
+UDP_RESPONSE_TIMEOUT = 5
+# A poll includes two authentication exchanges and one data exchange.
+UPDATE_ATTEMPT_TIMEOUT = 18
+SET_ATTEMPT_TIMEOUT = 12
+RETRY_DELAY = 0.5
+# Do not discard a recent, confirmed reading for a single missed poll.
+STALE_DATA_GRACE_SECONDS = 60
