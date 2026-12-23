@@ -83,7 +83,7 @@ class AlsavoProClimate(AlsavoProEntity, CoordinatorEntity, ClimateEntity):
         if not self.available:
             return None
 
-        if not self._data_handler.is_power_on:
+        if not self._data_handler.is_power_on and not self._data_handler.waiting_for_water_flow:
             return HVACMode.OFF
 
         return OPERATING_MODES.get(self._data_handler.operating_mode)
@@ -100,6 +100,8 @@ class AlsavoProClimate(AlsavoProEntity, CoordinatorEntity, ClimateEntity):
             "configured_mode": configured_mode.value if configured_mode is not None else None,
             "fault": fault.strip() or None,
             "data_stale": self._data_handler.data_stale,
+            "waiting_for_water_flow": self._data_handler.waiting_for_water_flow,
+            "device_power_on": self._data_handler.is_power_on,
         }
 
     @property
@@ -107,6 +109,8 @@ class AlsavoProClimate(AlsavoProEntity, CoordinatorEntity, ClimateEntity):
         """Report activity from pump data, independently of sensor entities."""
         if not self.available:
             return None
+        if self._data_handler.waiting_for_water_flow:
+            return HVACAction.IDLE
         if not self._data_handler.is_power_on:
             return HVACAction.OFF
         code = self._data_handler.get_status_value(53)

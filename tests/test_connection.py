@@ -18,9 +18,14 @@ controller = importlib.import_module(".AlsavoPyCtrl", package.__name__)
 transport = importlib.import_module(".udpclient", package.__name__)
 
 
-def valid_data():
+def valid_data(power=True, flow_fault=False, mode=1):
     response = Mock(parts=1)
     response.has_config_value.return_value = True
+    response.has_status_value.return_value = True
+    response.get_config_value.side_effect = lambda idx: (
+        mode | (32 if power else 0) if idx == 4 else 0
+    )
+    response.get_status_value.side_effect = lambda idx: 4 if idx == 48 and flow_fault else 0
     return response
 
 
@@ -84,6 +89,87 @@ class ConnectionTests(IsolatedAsyncioTestCase):
         self.assertFalse(await self.handler.update())
         self.assertFalse(self.handler.is_online)
         self.assertEqual(self.handler._session.query_all.await_count, 2)
+
+    async def test_flow_loss_preserves_mode_until_flow_returns(self):
+        self.handler._session.query_all.return_value = valid_data()
+        self.assertTrue(await self.handler.update())
+        self.assertFalse(self.handler.waiting_for_water_flow)
+        self.handler._session.query_all.return_value = valid_data(power=False, flow_fault=True)
+        self.assertTrue(await self.handler.update())
+        self.assertFalse(self.handler.is_power_on)
+        self.assertTrue(self.handler.waiting_for_water_flow)
+        self.assertEqual(self.handler.operating_mode, 1)
+        self.handler._session.query_all.return_value = valid_data()
+        self.assertTrue(await self.handler.update())
+        self.assertFalse(self.handler.waiting_for_water_flow)
+        self.assertTrue(self.handler.is_power_on)
+
+    async def test_normal_off_then_flow_loss_stays_off(self):
+        self.handler._session.query_all.return_value = valid_data(power=False)
+        await self.handler.update()
+        self.handler._session.query_all.return_value = valid_data(power=False, flow_fault=True)
+        await self.handler.update()
+        self.assertFalse(self.handler.waiting_for_water_flow)
+
+    async def test_explicit_off_during_flow_loss_stays_off(self):
+        self.handler._session.query_all.return_value = valid_data()
+        await self.handler.update()
+        self.handler._session.query_all.return_value = valid_data(power=False, flow_fault=True)
+        await self.handler.update()
+        self.assertTrue(self.handler.waiting_for_water_flow)
+        await self.handler.set_power_off()
+        await self.handler.update()
+        self.assertFalse(self.handler.waiting_for_water_flow)
+        await self.handler.set_cooling_mode()
+        self.handler._session.query_all.return_value = valid_data(power=False, flow_fault=True, mode=0)
+        await self.handler.update()
+        self.assertTrue(self.handler.waiting_for_water_flow)
+        self.assertEqual(self.handler.operating_mode, 0)
+
+    async def test_startup_during_flow_loss(self):
+        self.handler._session.query_all.return_value = valid_data(power=False, flow_fault=True)
+        await self.handler.update()
+        self.assertTrue(self.handler.waiting_for_water_flow)
+
+    async def test_flow_fault_extends_but_does_not_remove_stale_timeout(self):
+        self.handler._session.query_all.return_value = valid_data(power=False, flow_fault=True)
+        await self.handler.update()
+        self.handler._session.query_all.side_effect = TimeoutError
+        self.now.return_value = 200.0
+        self.assertFalse(await self.handler.update())
+        self.assertTrue(self.handler.is_online)
+        self.assertTrue(self.handler.data_stale)
+        self.now.return_value = 280.0
+        self.assertFalse(await self.handler.update())
+        self.assertFalse(self.handler.is_online)
+        self.handler._session.query_all.side_effect = None
+        self.handler._session.query_all.return_value = valid_data()
+        self.assertTrue(await self.handler.update())
+        self.assertTrue(self.handler.is_online)
+        self.assertFalse(self.handler.data_stale)
+
+    async def test_timeout_reports_failing_stage(self):
+        self.handler._session.connect.side_effect = TimeoutError
+        self.assertFalse(await self.handler.update())
+        self.assertIn("authentication timed out", self.handler.last_update_error)
+        self.handler._session.connect.side_effect = None
+        self.handler._session.query_all.side_effect = TimeoutError
+        self.assertFalse(await self.handler.update())
+        self.assertIn("status query timed out", self.handler.last_update_error)
+
+    async def test_missing_water_flow_status_is_not_accepted(self):
+        incomplete = valid_data()
+        incomplete.has_status_value.side_effect = lambda idx: idx != 48
+        self.handler._session.query_all.side_effect = [incomplete, valid_data()]
+        self.assertTrue(await self.handler.update())
+        self.assertEqual(self.handler._session.connect.await_count, 2)
+
+    async def test_payload_boundary(self):
+        payload = controller.Payload(0, 1, 4, 48, 2)
+        payload.data = (4, 0x40)
+        self.assertEqual(payload.get_value(48), 4)
+        self.assertEqual(payload.get_value(49), 0x40)
+        self.assertEqual(payload.get_value(50), 0)
 
     async def test_incomplete_response_is_retried(self):
         incomplete = Mock(parts=1)

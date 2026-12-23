@@ -26,8 +26,33 @@ class Tests(unittest.TestCase):
             (True,True,3,0,'idle'),(True,True,4,0,'idle'),
             (True,True,5,50,None),(True,True,0,0,None),(True,True,99,50,None)]:
             with self.subTest(code=code,hz=hz,power=power,online=online):
-                handler=NS(is_power_on=power,get_status_value=lambda idx: {53:code,27:hz}[idx])
+                handler=NS(is_power_on=power,waiting_for_water_flow=False,get_status_value=lambda idx: {53:code,27:hz}[idx])
                 self.assertEqual(method(NS(available=online,_data_handler=handler)),expected)
+
+    def test_water_flow_interlock_climate_state(self):
+        modes = NS(OFF="off", HEAT="heat", COOL="cool", AUTO="auto")
+        actions = NS(OFF="off", IDLE="idle", HEATING="heating", COOLING="cooling",
+                     DEFROSTING="defrosting")
+        mapping = {0: modes.COOL, 1: modes.HEAT, 2: modes.AUTO}
+        mode_method = load_method("climate.py", "AlsavoProClimate", "hvac_mode",
+                                  {"HVACMode": modes, "OPERATING_MODES": mapping})
+        action_method = load_method("climate.py", "AlsavoProClimate", "hvac_action",
+                                    {"HVACAction": actions})
+        for mode, name in mapping.items():
+            for power in (False, True):
+                with self.subTest(mode=mode, power=power):
+                    entity = NS(available=True, _data_handler=NS(
+                        is_power_on=power, waiting_for_water_flow=True, operating_mode=mode
+                    ))
+                    self.assertEqual(mode_method(entity), name)
+                    self.assertEqual(action_method(entity), actions.IDLE)
+            entity._data_handler.is_power_on = False
+            entity._data_handler.waiting_for_water_flow = False
+            self.assertEqual(mode_method(entity), modes.OFF)
+            self.assertEqual(action_method(entity), actions.OFF)
+            entity.available = False
+            self.assertIsNone(mode_method(entity))
+            self.assertIsNone(action_method(entity))
 
     def test_reconfigure(self):
         # Fake only the framework boundary; execute the actual reconfigure method.

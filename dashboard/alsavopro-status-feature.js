@@ -56,13 +56,16 @@ class AlsavoProStatusFeature extends HTMLElement {
     const entity = this.homeAssistant?.states[this.entityId];
     const available = entity && !["unknown", "unavailable"].includes(entity.state);
     const fault = available ? entity.attributes.fault : null;
+    const waiting = available && entity.attributes.waiting_for_water_flow;
+    const stale = available && entity.attributes.data_stale;
     const mode = available ? modeLabels[entity.attributes.configured_mode] : null;
-    this.faultLine.hidden = !fault;
-    this.faultLine.textContent = fault
-      ? [entity.state === "off" ? "Off" : null, ...fault.split(/[\r\n]+/)]
-          .filter(Boolean)
-          .join(" · ")
-      : "";
+    const status = [
+      waiting ? "Idle" : (entity?.state === "off" && fault ? "Off" : null),
+      ...(fault ? fault.split(/[\r\n]+/) : []),
+      stale ? "Last known reading" : null,
+    ].filter(Boolean);
+    this.faultLine.hidden = status.length === 0;
+    this.faultLine.textContent = status.join(" · ");
     this.modeLine.hidden = !mode;
     this.modeLine.textContent = mode ?? "";
   }

@@ -34,3 +34,6 @@ SET_ATTEMPT_TIMEOUT = 12
 RETRY_DELAY = 0.5
 # Do not discard a recent, confirmed reading for a single missed poll.
 STALE_DATA_GRACE_SECONDS = 60
+
+# Flow-interlocked controllers can temporarily miss more local UDP polls.
+WATER_FLOW_GRACE_SECONDS = 180
