@@ -170,7 +170,7 @@ class AlsavoProClimate(AlsavoProEntity, CoordinatorEntity, ClimateEntity):
             await self.coordinator.async_request_refresh()
 
     @property
-    def temperature_unit(self):
+    def native_temperature_unit(self):
         """Return the unit of measurement which this device uses."""
         return UnitOfTemperature.CELSIUS
 
@@ -185,14 +185,21 @@ class AlsavoProClimate(AlsavoProEntity, CoordinatorEntity, ClimateEntity):
         return self._data_handler.get_temperature_from_status(55)
 
     @property
-    def current_temperature(self):
+    def native_current_temperature(self):
         """Return the current temperature."""
         return self._data_handler.water_in_temperature
 
     @property
-    def target_temperature(self):
+    def native_target_temperature(self):
         """Return the temperature we try to reach."""
         return self._data_handler.target_temperature
+
+    # Home Assistant before 2026.11 reads the legacy properties. Never define
+    # them on newer versions, where overriding them emits deprecation warnings.
+    if not hasattr(ClimateEntity, "native_temperature_unit"):
+        temperature_unit = native_temperature_unit
+        current_temperature = native_current_temperature
+        target_temperature = native_target_temperature
 
     @property
     def target_temperature_step(self):
