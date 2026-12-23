@@ -3,10 +3,10 @@ import logging
 from datetime import timedelta
 from pathlib import Path
 
-import async_timeout
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
+    UpdateFailed,
 )
 
 from homeassistant.const import (
@@ -92,17 +92,21 @@ class AlsavoProDataCoordinator(DataUpdateCoordinator):
         self.data_handler = data_handler
 
     async def _async_update_data(self):
-        _LOGGER.debug("_async_update_data")
-        try:
-            async with async_timeout.timeout(10):
-                await self.data_handler.update()
-                return self.data_handler
-        except Exception as ex:
-            _LOGGER.debug("_async_update_data timed out")
+        await self.data_handler.update()
+        if not self.data_handler.is_online:
+            raise UpdateFailed(
+                self.data_handler.last_update_error or "Heat pump unavailable"
+            )
+        return self.data_handler
 
 
 class AlsavoProEntity:
-    """Mixin providing device_info for Alsavo Pro entities."""
+    """Mixin providing device information and consistent availability."""
+
+    @property
+    def available(self) -> bool:
+        """Do not report sensor values when the cached data is too old."""
+        return self._data_handler.is_online
 
     @property
     def device_info(self) -> DeviceInfo:

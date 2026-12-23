@@ -5,8 +5,12 @@ import random
 import struct
 from datetime import datetime, timezone
 from enum import Enum
-from custom_components.alsavopro.const import MODE_TO_CONFIG, NO_WATER_FLUX, WATER_TEMP_TOO_LOW, MAX_UPDATE_RETRIES, \
-     MAX_SET_CONFIG_RETRIES
+from time import monotonic
+from .const import (
+    MODE_TO_CONFIG, NO_WATER_FLUX, WATER_TEMP_TOO_LOW,
+    MAX_UPDATE_RETRIES, MAX_SET_CONFIG_RETRIES, UPDATE_ATTEMPT_TIMEOUT,
+    SET_ATTEMPT_TIMEOUT, RETRY_DELAY, STALE_DATA_GRACE_SECONDS,
+)
 from .udpclient import UDPClient
 
 _LOGGER = logging.getLogger(__name__)
@@ -24,51 +28,83 @@ class AlsavoPro:
         self._password = password
         self._data = QueryResponse(0, 0)
         self._session = AlsavoSocketCom()
-        self._set_retries = 0
-        self._update_retries = 0
+        self._operation_lock = asyncio.Lock()
+        self._last_success = None
+        self._last_update_error = None
         self._online = False
 
+    async def _connect(self):
+        await self._session.connect(
+            self._ip_address, int(self._port_no), int(self._serial_no), self._password
+        )
+
+    async def _query_once(self):
+        await self._connect()
+        data = await self._session.query_all()
+        if data is None or not data.parts or not data.has_config_value(4):
+            raise ConnectionError("Heat pump response did not include its power and mode settings")
+        return data
+
     async def update(self):
-        _LOGGER.debug(f"update")
-        try:
-            await self._session.connect(self._ip_address, int(self._port_no), int(self._serial_no), self._password)
-            data = await self._session.query_all()
-            if data is None or not data.parts or not data.has_config_value(4):
-                raise ConnectionError("Heat pump response did not include its power and mode settings")
-            self._data = data
-            self._online = True
-            self._update_retries = 0
-        except asyncio.CancelledError:
-            self._online = False
-            self._update_retries = 0
-            raise
-        except Exception as e:
-            if self._update_retries < MAX_UPDATE_RETRIES:
-                self._update_retries += 1
-                await self.update()
-            else:
-                self._update_retries = 0
-                _LOGGER.error(f"Unable to update: {e}")
-                self._online = False
+        """Retry transient failures without immediately discarding valid data."""
+        async with self._operation_lock:
+            for attempt in range(MAX_UPDATE_RETRIES + 1):
+                try:
+                    data = await asyncio.wait_for(
+                        self._query_once(), timeout=UPDATE_ATTEMPT_TIMEOUT
+                    )
+                except (OSError, TimeoutError, ValueError, struct.error, IndexError) as err:
+                    self._last_update_error = f"{type(err).__name__}: {err}"
+                    _LOGGER.debug("Heat pump poll attempt %s failed: %s",
+                                  attempt + 1, self._last_update_error)
+                    if attempt < MAX_UPDATE_RETRIES:
+                        await asyncio.sleep(RETRY_DELAY)
+                    continue
+
+                self._data = data
+                self._last_success = monotonic()
+                self._last_update_error = None
+                self._online = True
+                return True
+
+            self._online = (
+                self._last_success is not None
+                and monotonic() - self._last_success < STALE_DATA_GRACE_SECONDS
+            )
+            return False
+
+    async def _set_config_once(self, idx, value):
+        await self._connect()
+        await self._session.set_config(idx, value)
 
     async def set_config(self, idx: int, value: int):
-        _LOGGER.debug(f"set_config({idx}, {value})")
-        try:
-            await self._session.connect(self._ip_address, int(self._port_no), int(self._serial_no), self._password)
-            await self._session.set_config(idx, value)
-            self._set_retries = 0
-        except Exception as e:
-            if self._set_retries < MAX_SET_CONFIG_RETRIES:
-                self._set_retries += 1
-                await self.set_config(idx, value)
-            else:
-                self._set_retries = 0
-                _LOGGER.error(f"Unable to set config: {idx}, {value} Error: {e}")
-                self._online = False
+        """Serialize writes with polling so authentication cannot overlap."""
+        async with self._operation_lock:
+            for attempt in range(MAX_SET_CONFIG_RETRIES + 1):
+                try:
+                    await asyncio.wait_for(
+                        self._set_config_once(idx, value), timeout=SET_ATTEMPT_TIMEOUT
+                    )
+                    return
+                except (OSError, TimeoutError, ValueError, struct.error, IndexError) as err:
+                    if attempt == MAX_SET_CONFIG_RETRIES:
+                        raise ConnectionError("Unable to send heat pump setting") from err
+                    _LOGGER.debug("Heat pump write attempt %s failed: %s",
+                                  attempt + 1, err)
+                    await asyncio.sleep(RETRY_DELAY)
 
     @property
     def is_online(self) -> bool:
         return self._online and self._data.parts > 0
+
+    @property
+    def data_stale(self) -> bool:
+        """The most recent poll failed; values are from the last successful poll."""
+        return self._last_success is not None and self._last_update_error is not None
+
+    @property
+    def last_update_error(self):
+        return self._last_update_error
 
     @property
     def unique_id(self):
@@ -454,7 +490,7 @@ class AlsavoSocketCom:
         resp = await self.send_and_rcv_packet(b'\x08\x01\x00\x00\x00\x02\x00\x2e\xff\xff\x00\x00')
         self.lstConfigReqTime = datetime.now()
         if resp is None:
-            raise Exception("query_all: no response")
+            raise ConnectionError("query_all: no response")
         return QueryResponse.unpack(resp[0][16:])
 
     async def set_config(self, idx: int, value: int):

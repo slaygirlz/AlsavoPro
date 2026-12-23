@@ -99,6 +99,7 @@ class AlsavoProClimate(AlsavoProEntity, CoordinatorEntity, ClimateEntity):
         return {
             "configured_mode": configured_mode.value if configured_mode is not None else None,
             "fault": fault.strip() or None,
+            "data_stale": self._data_handler.data_stale,
         }
 
     @property

@@ -44,6 +44,21 @@ With AlsavoPro 0.1.3 or newer, the dashboard feature loads automatically.
 
 If the heat pump shuts down on a water flow fault, the card shows **Off · Waiting for water flow** and the selected mode beneath the thermostat controls. You can remove the separate Markdown card if you added one earlier.
 
+## Connection reliability
+
+The integration polls every 15 seconds when updates complete normally. A poll
+can require three UDP exchanges, each with a five-second response timeout.
+A failed poll is retried once, with a fresh authentication handshake. Polling and
+writes are serialized to prevent overlapping handshakes.
+
+If both attempts fail, the latest confirmed reading is retained while it is
+less than 60 seconds old at the end of the poll. The thermostat exposes
+`data_stale: true` during this grace period. With no prior reading or once
+the grace period expires, the entities become unavailable and the connectivity
+sensor reports disconnected. Normal polling automatically resumes after a
+successful response. An unavailable state indicates that the integration has
+not received fresh data; it does not establish that the heat pump itself stopped.
+
 ## Validation
 
 Python compilation, JSON parsing and isolated behavior checks passed. The checks use framework stand-ins and do not replace testing in Home Assistant. This update has not been tested on a live pump or Home Assistant instance.
