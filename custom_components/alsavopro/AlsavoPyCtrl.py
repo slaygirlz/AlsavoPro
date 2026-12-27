@@ -46,18 +46,21 @@ class AlsavoPro:
 
     async def _query_once(self):
         try:
-            await self._connect()
-        except TimeoutError as err:
-            raise TimeoutError("Heat pump authentication timed out") from err
-        try:
-            data = await self._session.query_all()
-        except TimeoutError as err:
-            raise TimeoutError("Heat pump status query timed out") from err
-        if data is None or not data.parts or not data.has_config_value(4):
-            raise ConnectionError("Heat pump response did not include its power and mode settings")
-        if not all(data.has_status_value(idx) for idx in (16, 48)):
-            raise ConnectionError("Heat pump response did not include water temperature and flow status")
-        return data
+            try:
+                await self._connect()
+            except TimeoutError as err:
+                raise TimeoutError("Heat pump authentication timed out") from err
+            try:
+                data = await self._session.query_all()
+            except TimeoutError as err:
+                raise TimeoutError("Heat pump status query timed out") from err
+            if data is None or not data.parts or not data.has_config_value(4):
+                raise ConnectionError("Heat pump response did not include its power and mode settings")
+            if not all(data.has_status_value(idx) for idx in (16, 48)):
+                raise ConnectionError("Heat pump response did not include water temperature and flow status")
+            return data
+        finally:
+            self._session.disconnect()
 
     async def update(self):
         """Retry transient failures without immediately discarding valid data."""
@@ -91,8 +94,11 @@ class AlsavoPro:
             return False
 
     async def _set_config_once(self, idx, value):
-        await self._connect()
-        await self._session.set_config(idx, value)
+        try:
+            await self._connect()
+            await self._session.set_config(idx, value)
+        finally:
+            self._session.disconnect()
 
     async def set_config(self, idx: int, value: int):
         """Serialize writes with polling so authentication cannot overlap."""
@@ -507,37 +513,81 @@ class AlsavoSocketCom:
         self.lstConfigReqTime = None
         self.client = None
 
-    async def send_and_receive(self, bytes_to_send):
-        _LOGGER.debug(f"send_and_receive())")
-        response = await self.client.send_rcv(bytes_to_send)
-        _LOGGER.debug(f"Received response")
-        return response
+    def disconnect(self):
+        """Release an allocated protocol session, even after a failed request."""
+        client = self.client
+        if client is None:
+            return
+        try:
+            if self.CSID is not None and self.DSIS is not None:
+                # AlsavoCtrl protocol: action 7 releases the session, not pump power.
+                payload = b'\x07\x00\x00\x00'
+                header = PacketHeader(0x32, 0, self.CSID, self.DSIS, 0xf3, len(payload))
+                client.send_now(header.pack() + payload)
+                _LOGGER.debug("Sent heat pump session release CSID=%x", self.CSID)
+        except OSError as err:
+            # A lost socket cannot be released; preserve the original result/error.
+            _LOGGER.debug("Could not release heat pump session: %s", err)
+        finally:
+            client.close()
+            self.client = None
+            self.CSID = self.DSIS = self.serverToken = self.clientToken = None
+            self.password = self.serialQ = None
 
-    async def send(self, bytes_to_send):
-        _LOGGER.debug(f"send())")
-        await self.client.send(bytes_to_send)
+    def _handle_unsolicited(self, data):
+        """Handle server-initiated status pushes and session resets."""
+        if len(data) < 17:
+            return False
+        header = PacketHeader.unpack(data[:16])
+        if self.CSID is None or (header.csid, header.dsid) != (self.CSID, self.DSIS):
+            return False
+        if header.cmd == 0xf3 and data[16] == 7:
+            raise ConnectionError("Heat pump reset the session")
+        if header.cmd == 0xf4 and not header.is_reply and data[16] == 0x0b:
+            if len(data) >= 26:
+                payload = b'\x0b\x01\x00\x00\x00\x02\x00\x2e\x00' + data[25:26] + b'\x00\x00'
+                reply = PacketHeader(0x30, header.seq, self.CSID, self.DSIS, 0xf4, len(payload))
+                self.client.send_now(reply.pack() + payload)
+            return True
+        return False
+
+    async def send_and_receive(self, bytes_to_send, *, auth_response=False):
+        request = PacketHeader.unpack(bytes_to_send[:16])
+
+        def accept(data):
+            if len(data) < 16:
+                return False
+            header = PacketHeader.unpack(data[:16])
+            if header.cmd != request.cmd or header.seq != request.seq:
+                return False
+            if self.CSID is not None and (header.csid, header.dsid) != (self.CSID, self.DSIS):
+                return False
+            if request.cmd == 0xf2:
+                # Authentication packets are not regular command acknowledgements.
+                # Ignore a duplicated challenge while waiting for the auth result.
+                return not (auth_response and data[16:20] == b'\x03\x00\x00\x00')
+            return header.is_reply
+
+        _LOGGER.debug("send_and_receive()")
+        response = await self.client.send_rcv(bytes_to_send, accept=accept)
+        _LOGGER.debug("Received response")
+        return response
 
     async def get_auth_challenge(self):
         auth_intro = AuthIntro(self.clientToken, self.serialQ)
-        response = await self.send_and_receive(bytes(auth_intro.pack()))
+        response = await self.send_and_receive(auth_intro.pack())
         return AuthChallenge.unpack(response[0])
 
     async def send_auth_response(self, ctx):
         resp = AuthResponse(self.CSID, self.DSIS, ctx.digest())
-        return await self.send_and_receive(resp.pack())
+        return await self.send_and_receive(resp.pack(), auth_response=True)
 
     async def send_and_rcv_packet(self, payload: bytes, cmd=0xf4):
-        _LOGGER.debug(f"send_and_rcv_packet(payload, {cmd})")
-        if self.CSID is not None and self.DSIS is not None:
-            return await self.send_and_receive(
-                PacketHeader(0x32, 0, self.CSID, self.DSIS, cmd, payload.__len__()).pack() + payload
-            )
-        return None
-
-    async def send_packet(self, payload: bytes, cmd=0xf4):
-        _LOGGER.debug(f"send_packet(payload, {cmd})")
-        if self.CSID is not None and self.DSIS is not None:
-            await self.send(PacketHeader(0x32, 0, self.CSID, self.DSIS, cmd, payload.__len__()).pack() + payload)
+        if self.CSID is None or self.DSIS is None:
+            raise ConnectionError("Heat pump session is not authenticated")
+        return await self.send_and_receive(
+            PacketHeader(0x32, 0, self.CSID, self.DSIS, cmd, len(payload)).pack() + payload
+        )
 
     async def query_all(self):
         """ Query all information from the heat pump """
@@ -555,15 +605,17 @@ class AlsavoSocketCom:
         idx_l = (idx & 0xff).to_bytes(1, 'big')
         val_h = ((value >> 8) & 0xff).to_bytes(1, 'big')
         val_l = (value & 0xff).to_bytes(1, 'big')
-        await self.send_packet(b'\x09\x01\x00\x00\x00\x02\x00\x2e\x00\x02\x00\x04' + idx_h + idx_l + val_h + val_l)
+        # Wait for the controller's reply before releasing the session.
+        await self.send_and_rcv_packet(b'\x09\x01\x00\x00\x00\x02\x00\x2e\x00\x02\x00\x04' + idx_h + idx_l + val_h + val_l)
 
     async def connect(self, server_ip, server_port, serial, password):
         _LOGGER.debug("Connecting to Alsavo Pro")
 
+        self.disconnect()
         self.clientToken = random.randint(0, 65535)
         self.serialQ = serial
         self.password = password
-        self.client = UDPClient(server_ip, server_port)
+        self.client = UDPClient(server_ip, server_port, self._handle_unsolicited)
 
         _LOGGER.debug("Asking for auth challenge")
         auth_challenge = await self.get_auth_challenge()
@@ -575,8 +627,7 @@ class AlsavoSocketCom:
         self.DSIS = auth_challenge.hdr.dsid
         self.serverToken = auth_challenge.serverToken
 
-        _LOGGER.debug(f"Received handshake, CSID={hex(self.CSID)}, DSID={hex(self.DSIS)}, "
-                      f"server token {hex(self.serverToken)}")
+        _LOGGER.debug("Received handshake, CSID=%x, DSID=%x", self.CSID, self.DSIS)
 
         ctx = hashlib.md5()
         ctx.update(self.clientToken.to_bytes(4, "big"))
