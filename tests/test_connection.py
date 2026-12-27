@@ -40,7 +40,7 @@ class ConnectionTests(IsolatedAsyncioTestCase):
         self.handler = controller.AlsavoPro("Pool", "123", "127.0.0.1", "1194", "test")
         self.handler._session = SimpleNamespace(
             connect=AsyncMock(), query_all=AsyncMock(return_value=valid_data()),
-            set_config=AsyncMock(),
+            set_config=AsyncMock(), disconnect=Mock(),
         )
 
     async def test_slow_handshake_and_query_within_attempt_budget(self):
@@ -243,10 +243,26 @@ class ConnectionTests(IsolatedAsyncioTestCase):
 
     async def test_udp_late_callbacks_do_not_complete_future_twice(self):
         future = asyncio.get_running_loop().create_future()
-        protocol = transport.UDPClient.EchoClientProtocol(b"query", future)
-        protocol.transport = Mock()
+        protocol = transport.UDPClient("127.0.0.1", 1194)
+        protocol._pending = future
         future.cancel()
         protocol.datagram_received(b"late", ("127.0.0.1", 1194))
         protocol.error_received(ConnectionError())
         protocol.connection_lost(None)
         self.assertTrue(future.cancelled())
+
+    async def test_cleanup_on_retry_and_cancellation(self):
+        self.handler._session.query_all.side_effect = [TimeoutError(), valid_data()]
+        self.assertTrue(await self.handler.update())
+        self.assertEqual(self.handler._session.disconnect.call_count, 2)
+        started = asyncio.Event()
+        async def hang():
+            started.set()
+            await asyncio.Event().wait()
+        self.handler._session.query_all.side_effect = hang
+        poll = asyncio.create_task(self.handler.update())
+        await started.wait()
+        poll.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await poll
+        self.assertEqual(self.handler._session.disconnect.call_count, 3)

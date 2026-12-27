@@ -60,6 +60,11 @@ can require three UDP exchanges, each with a five-second response timeout.
 A failed poll is retried once, with a fresh authentication handshake. Polling and
 writes are serialized to prevent overlapping handshakes.
 
+Each transaction now uses a single UDP socket and sends the protocol's
+session-release command before closing it, including after a timeout or
+cancellation when session IDs are known. Writes wait for their reply before
+releasing the session. Session cleanup does not send a heater power command.
+
 If both attempts fail, the latest confirmed reading is retained while it is
 less than 60 seconds old at the end of the poll (180 seconds while the last confirmed state is waiting for water flow). The thermostat exposes
 `data_stale: true` during this grace period. With no prior reading or once

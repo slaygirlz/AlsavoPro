@@ -30,7 +30,7 @@ MAX_SET_CONFIG_RETRIES = 1
 UDP_RESPONSE_TIMEOUT = 5
 # A poll includes two authentication exchanges and one data exchange.
 UPDATE_ATTEMPT_TIMEOUT = 18
-SET_ATTEMPT_TIMEOUT = 12
+SET_ATTEMPT_TIMEOUT = 18
 RETRY_DELAY = 0.5
 # Do not discard a recent, confirmed reading for a single missed poll.
 STALE_DATA_GRACE_SECONDS = 60
