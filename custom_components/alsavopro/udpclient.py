@@ -18,21 +18,35 @@ class UDPClient(asyncio.DatagramProtocol):
         self._pending = None
         self._accept = None
         self._closed = False
+        self._failure = None
+        self._received = 0
+        self._unsolicited = 0
+
+    @property
+    def is_open(self):
+        return not self._closed and self._failure is None and self._transport is not None
 
     def connection_made(self, transport):
         self._transport = transport
 
     def datagram_received(self, data, addr):
+        if self._closed:
+            return
+        waiting = self._pending is not None and not self._pending.done()
+        if waiting:
+            self._received += 1
         try:
             if self._on_unsolicited is not None and self._on_unsolicited(data):
+                if waiting:
+                    self._unsolicited += 1
                 return
-            if self._pending is not None and not self._pending.done():
-                if self._accept is None or self._accept(data):
-                    self._pending.set_result(data)
+            if waiting and (self._accept is None or self._accept(data)):
+                self._pending.set_result(data)
         except (OSError, ValueError) as exc:
             self.error_received(exc)
 
     def error_received(self, exc):
+        self._failure = exc
         if self._pending is not None and not self._pending.done():
             self._pending.set_exception(exc)
 
@@ -44,6 +58,8 @@ class UDPClient(asyncio.DatagramProtocol):
     async def _ensure_transport(self):
         if self._closed:
             raise ConnectionError("UDP session is closed")
+        if self._failure is not None:
+            raise ConnectionError("UDP session failed") from self._failure
         if self._transport is None:
             loop = asyncio.get_running_loop()
             await loop.create_datagram_endpoint(
@@ -62,13 +78,19 @@ class UDPClient(asyncio.DatagramProtocol):
         future = asyncio.get_running_loop().create_future()
         self._pending = future
         self._accept = accept
+        self._received = self._unsolicited = 0
         try:
             self.send_now(bytes_to_send)
             data = await asyncio.wait_for(future, timeout=UDP_RESPONSE_TIMEOUT)
             return data, b'0'
-        except TimeoutError:
-            _LOGGER.debug("No UDP response within %s seconds", UDP_RESPONSE_TIMEOUT)
-            raise
+        except TimeoutError as err:
+            if not self._received:
+                detail = "no UDP datagrams received"
+            else:
+                detail = (f"{self._received} UDP datagram(s) received, "
+                          f"{self._unsolicited} unsolicited, no matching reply")
+            _LOGGER.debug("UDP timeout after %s seconds: %s", UDP_RESPONSE_TIMEOUT, detail)
+            raise TimeoutError(detail) from err
         finally:
             self._pending = None
             self._accept = None

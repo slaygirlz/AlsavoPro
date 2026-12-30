@@ -40,7 +40,7 @@ class ConnectionTests(IsolatedAsyncioTestCase):
         self.handler = controller.AlsavoPro("Pool", "123", "127.0.0.1", "1194", "test")
         self.handler._session = SimpleNamespace(
             connect=AsyncMock(), query_all=AsyncMock(return_value=valid_data()),
-            set_config=AsyncMock(), disconnect=Mock(),
+            set_config=AsyncMock(), disconnect=Mock(), is_connected=False,
         )
 
     async def test_slow_handshake_and_query_within_attempt_budget(self):
@@ -254,7 +254,7 @@ class ConnectionTests(IsolatedAsyncioTestCase):
     async def test_cleanup_on_retry_and_cancellation(self):
         self.handler._session.query_all.side_effect = [TimeoutError(), valid_data()]
         self.assertTrue(await self.handler.update())
-        self.assertEqual(self.handler._session.disconnect.call_count, 2)
+        self.assertEqual(self.handler._session.disconnect.call_count, 1)
         started = asyncio.Event()
         async def hang():
             started.set()
@@ -265,4 +265,4 @@ class ConnectionTests(IsolatedAsyncioTestCase):
         poll.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await poll
-        self.assertEqual(self.handler._session.disconnect.call_count, 3)
+        self.assertEqual(self.handler._session.disconnect.call_count, 2)

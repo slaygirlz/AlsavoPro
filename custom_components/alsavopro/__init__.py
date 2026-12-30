@@ -14,6 +14,7 @@ from homeassistant.const import (
     CONF_IP_ADDRESS,
     CONF_PORT,
     CONF_NAME,
+    EVENT_HOMEASSISTANT_STOP,
 )
 
 from .AlsavoPyCtrl import AlsavoPro
@@ -55,16 +56,25 @@ async def async_setup_entry(hass, entry):
     data_handler = AlsavoPro(name, serial_no, ip_address, port_no, password)
     data_handler.entity_identity = entry.data.get("entity_identity", f"{name}_{serial_no}")
     data_handler.device_identity = entry.data.get("device_identity", serial_no)
-    await data_handler.update()
-    data_coordinator = AlsavoProDataCoordinator(hass, data_handler)
+    try:
+        await data_handler.update()
+        data_coordinator = AlsavoProDataCoordinator(hass, data_handler)
+        hass.data.setdefault(DOMAIN, {})[entry.entry_id] = data_coordinator
+        await hass.config_entries.async_forward_entry_setups(
+            entry, ["binary_sensor", "sensor", "climate", "number"]
+        )
 
-    if DOMAIN not in hass.data:
-        hass.data[DOMAIN] = {}
-    hass.data[DOMAIN][entry.entry_id] = data_coordinator
+        async def async_stop(_event):
+            await data_handler.async_close()
 
-    await hass.config_entries.async_forward_entry_setups(entry, ['binary_sensor', 'sensor', 'climate', 'number'])
-
-    return True
+        entry.async_on_unload(
+            hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, async_stop)
+        )
+        return True
+    except BaseException:
+        await data_handler.async_close()
+        hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+        raise
 
 
 async def async_unload_entry(hass, config_entry):
@@ -73,7 +83,9 @@ async def async_unload_entry(hass, config_entry):
         config_entry, ["binary_sensor", "climate", "sensor", "number"]
     )
     if unload_ok:
-        hass.data[DOMAIN].pop(config_entry.entry_id, None)
+        coordinator = hass.data[DOMAIN].pop(config_entry.entry_id, None)
+        if coordinator is not None:
+            await coordinator.data_handler.async_close()
     return unload_ok
 
 
