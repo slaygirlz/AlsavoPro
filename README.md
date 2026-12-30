@@ -55,15 +55,22 @@ If the heat pump shuts down on a water flow fault, the card shows **Idle · Wait
 
 ## Connection reliability
 
-The integration polls every 15 seconds when updates complete normally. A poll
-can require three UDP exchanges, each with a five-second response timeout.
-A failed poll is retried once, with a fresh authentication handshake. Polling and
-writes are serialized to prevent overlapping handshakes.
+The integration polls every 15 seconds when updates complete normally. Local
+connections reuse a single authenticated UDP session, including across polls and
+explicit configuration writes. Requests have increasing sequence numbers and
+unsolicited status updates are acknowledged. Normal status polls maintain the
+session; no additional undocumented heartbeat is sent.
 
-Each transaction now uses a single UDP socket and sends the protocol's
-session-release command before closing it, including after a timeout or
-cancellation when session IDs are known. Writes wait for their reply before
-releasing the session. Session cleanup does not send a heater power command.
+If a request fails, times out or is cancelled, the session is released and its
+socket closed before retrying. The next attempt authenticates again. The socket
+is also released on integration unload and Home Assistant shutdown. The vendor
+cloud relay continues to use one session per transaction. Polls never write
+heater settings; explicit writes wait for a matching reply.
+
+Each UDP exchange has a five-second response timeout. Debug logs identify the
+authentication challenge, authentication reply or status-query failure, and
+distinguish no incoming datagrams from unmatched responses. Credentials and
+raw packets are not logged.
 
 If both attempts fail, the latest confirmed reading is retained while it is
 less than 60 seconds old at the end of the poll (180 seconds while the last confirmed state is waiting for water flow). The thermostat exposes

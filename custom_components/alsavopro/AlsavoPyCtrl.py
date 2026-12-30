@@ -10,7 +10,7 @@ from .const import (
     MODE_TO_CONFIG, NO_WATER_FLUX, WATER_TEMP_TOO_LOW,
     MAX_UPDATE_RETRIES, MAX_SET_CONFIG_RETRIES, UPDATE_ATTEMPT_TIMEOUT,
     SET_ATTEMPT_TIMEOUT, RETRY_DELAY, STALE_DATA_GRACE_SECONDS,
-    WATER_FLOW_GRACE_SECONDS,
+    WATER_FLOW_GRACE_SECONDS, CLOUD_IP,
 )
 from .udpclient import UDPClient
 
@@ -29,6 +29,10 @@ class AlsavoPro:
         self._password = password
         self._data = QueryResponse(0, 0)
         self._session = AlsavoSocketCom()
+        # Existing cloud entries store the fixed vendor relay address, not a mode
+        # flag. Keep the previous per-transaction behavior for that endpoint.
+        self._persistent_session = ip_address != CLOUD_IP
+        self._closed = False
         self._operation_lock = asyncio.Lock()
         self._last_success = None
         self._last_update_error = None
@@ -40,32 +44,47 @@ class AlsavoPro:
         self._last_reported_power = None
 
     async def _connect(self):
-        await self._session.connect(
-            self._ip_address, int(self._port_no), int(self._serial_no), self._password
-        )
+        if not self._session.is_connected:
+            await self._session.connect(
+                self._ip_address, int(self._port_no), int(self._serial_no), self._password
+            )
+
+    async def async_close(self):
+        """Stop this handler and release its session during unload/shutdown."""
+        self._closed = True
+        async with self._operation_lock:
+            self._session.disconnect()
+            self._online = False
 
     async def _query_once(self):
+        completed = False
         try:
             try:
                 await self._connect()
             except TimeoutError as err:
-                raise TimeoutError("Heat pump authentication timed out") from err
+                raise TimeoutError(f"Heat pump authentication timed out: {err}") from err
             try:
                 data = await self._session.query_all()
             except TimeoutError as err:
-                raise TimeoutError("Heat pump status query timed out") from err
+                raise TimeoutError(f"Heat pump status query timed out: {err}") from err
             if data is None or not data.parts or not data.has_config_value(4):
                 raise ConnectionError("Heat pump response did not include its power and mode settings")
             if not all(data.has_status_value(idx) for idx in (16, 48)):
                 raise ConnectionError("Heat pump response did not include water temperature and flow status")
+            completed = True
             return data
         finally:
-            self._session.disconnect()
+            # Also release the socket on cancellation. A timed-out or invalid
+            # request cannot safely share a session with the next transaction.
+            if not completed or not self._persistent_session:
+                self._session.disconnect()
 
     async def update(self):
         """Retry transient failures without immediately discarding valid data."""
         async with self._operation_lock:
             for attempt in range(MAX_UPDATE_RETRIES + 1):
+                if self._closed:
+                    return False
                 try:
                     data = await asyncio.wait_for(
                         self._query_once(), timeout=UPDATE_ATTEMPT_TIMEOUT
@@ -94,16 +113,21 @@ class AlsavoPro:
             return False
 
     async def _set_config_once(self, idx, value):
+        completed = False
         try:
             await self._connect()
             await self._session.set_config(idx, value)
+            completed = True
         finally:
-            self._session.disconnect()
+            if not completed or not self._persistent_session:
+                self._session.disconnect()
 
     async def set_config(self, idx: int, value: int):
         """Serialize writes with polling so authentication cannot overlap."""
         async with self._operation_lock:
             for attempt in range(MAX_SET_CONFIG_RETRIES + 1):
+                if self._closed:
+                    raise ConnectionError("Heat pump integration is closed")
                 try:
                     await asyncio.wait_for(
                         self._set_config_once(idx, value), timeout=SET_ATTEMPT_TIMEOUT
@@ -299,14 +323,16 @@ class PacketHeader:
         return (self.hdr & 2) == 0
 
     def pack(self):
-        # Struct format: char, char, uint16, uint32, uint32, uint16, uint16
-        return struct.pack('!BBHIIHH', self.hdr, self.pad, self.seq, self.csid, self.dsid, self.cmd, self.payloadLength)
+        # Match the reference AlsavoCtrl client: sequence bytes use little
+        # endian, while session IDs, command and payload length use network order.
+        return (struct.pack('!BB', self.hdr, self.pad)
+                + struct.pack('<H', self.seq)
+                + struct.pack('!IIHH', self.csid, self.dsid, self.cmd, self.payloadLength))
 
     @staticmethod
     def unpack(data):
-        unpacked_data = struct.unpack('!BBHIIHH', data)
-        return PacketHeader(unpacked_data[0], unpacked_data[2], unpacked_data[3], unpacked_data[4], unpacked_data[5],
-                            unpacked_data[6])
+        hdr, _, seq_bytes, csid, dsid, cmd, length = struct.unpack('!BB2sIIHH', data)
+        return PacketHeader(hdr, int.from_bytes(seq_bytes, 'little'), csid, dsid, cmd, length)
 
 
 class Timestamp:
@@ -500,8 +526,7 @@ class ConnectionStatus(Enum):
 
 
 class AlsavoSocketCom:
-    """ Socket communication handler for the Alsavo Pro integration """
-    """ Everything is pull-based. """
+    """Authenticated UDP session with serialized requests and status acknowledgements."""
 
     def __init__(self):
         self.serverToken = None
@@ -512,10 +537,18 @@ class AlsavoSocketCom:
         self.clientToken = None
         self.lstConfigReqTime = None
         self.client = None
+        self._authenticated = False
+        self._next_seq = 0
+
+    @property
+    def is_connected(self):
+        return self._authenticated and self.client is not None and self.client.is_open
 
     def disconnect(self):
         """Release an allocated protocol session, even after a failed request."""
         client = self.client
+        self._authenticated = False
+        self._next_seq = 0
         if client is None:
             return
         try:
@@ -542,6 +575,7 @@ class AlsavoSocketCom:
         if self.CSID is None or (header.csid, header.dsid) != (self.CSID, self.DSIS):
             return False
         if header.cmd == 0xf3 and data[16] == 7:
+            self._authenticated = False
             raise ConnectionError("Heat pump reset the session")
         if header.cmd == 0xf4 and not header.is_reply and data[16] == 0x0b:
             if len(data) >= 26:
@@ -568,9 +602,9 @@ class AlsavoSocketCom:
                 return not (auth_response and data[16:20] == b'\x03\x00\x00\x00')
             return header.is_reply
 
-        _LOGGER.debug("send_and_receive()")
+        _LOGGER.debug("Sending UDP request cmd=%04x seq=%d", request.cmd, request.seq)
         response = await self.client.send_rcv(bytes_to_send, accept=accept)
-        _LOGGER.debug("Received response")
+        _LOGGER.debug("Received UDP response cmd=%04x seq=%d", request.cmd, request.seq)
         return response
 
     async def get_auth_challenge(self):
@@ -583,11 +617,14 @@ class AlsavoSocketCom:
         return await self.send_and_receive(resp.pack(), auth_response=True)
 
     async def send_and_rcv_packet(self, payload: bytes, cmd=0xf4):
-        if self.CSID is None or self.DSIS is None:
+        if not self.is_connected:
             raise ConnectionError("Heat pump session is not authenticated")
-        return await self.send_and_receive(
-            PacketHeader(0x32, 0, self.CSID, self.DSIS, cmd, len(payload)).pack() + payload
+        seq = self._next_seq
+        response = await self.send_and_receive(
+            PacketHeader(0x32, seq, self.CSID, self.DSIS, cmd, len(payload)).pack() + payload
         )
+        self._next_seq = (seq + 1) & 0xffff
+        return response
 
     async def query_all(self):
         """ Query all information from the heat pump """
@@ -605,7 +642,7 @@ class AlsavoSocketCom:
         idx_l = (idx & 0xff).to_bytes(1, 'big')
         val_h = ((value >> 8) & 0xff).to_bytes(1, 'big')
         val_l = (value & 0xff).to_bytes(1, 'big')
-        # Wait for the controller's reply before releasing the session.
+        # Wait for the controller's reply before reusing the session.
         await self.send_and_rcv_packet(b'\x09\x01\x00\x00\x00\x02\x00\x2e\x00\x02\x00\x04' + idx_h + idx_l + val_h + val_l)
 
     async def connect(self, server_ip, server_port, serial, password):
@@ -618,7 +655,10 @@ class AlsavoSocketCom:
         self.client = UDPClient(server_ip, server_port, self._handle_unsolicited)
 
         _LOGGER.debug("Asking for auth challenge")
-        auth_challenge = await self.get_auth_challenge()
+        try:
+            auth_challenge = await self.get_auth_challenge()
+        except TimeoutError as err:
+            raise TimeoutError(f"initial challenge: {err}") from err
 
         if not auth_challenge.is_authorized:
             raise ConnectionError("Invalid auth challenge packet (pump offline?), disconnecting")
@@ -634,7 +674,10 @@ class AlsavoSocketCom:
         ctx.update(self.serverToken.to_bytes(4, "big"))
         ctx.update(md5_hash(self.password))
 
-        response = await self.send_auth_response(ctx)
+        try:
+            response = await self.send_auth_response(ctx)
+        except TimeoutError as err:
+            raise TimeoutError(f"authentication reply: {err}") from err
 
         if response is None or response[0].__len__() == 0:
             raise ConnectionError("Server not responding to auth response, disconnecting.")
@@ -643,4 +686,5 @@ class AlsavoSocketCom:
         if act != 0x00000005:
             raise ConnectionError("Server returned error in auth, disconnecting")
 
-        _LOGGER.debug("Connected.")
+        self._authenticated = True
+        _LOGGER.debug("Authenticated UDP session established CSID=%x", self.CSID)
